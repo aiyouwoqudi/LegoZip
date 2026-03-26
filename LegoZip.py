@@ -9,9 +9,47 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from datetime import datetime
 from pathlib import Path
+import hashlib
 
 # ================= 核心逻辑部分（优化版）=================
-# (核心逻辑部分保持不变)
+def calculate_md5_for_path(path, text_widget=None, log_func=None):
+    """
+    计算文件或文件夹的MD5总和。
+    为了保证一致性，文件内容将按文件名排序后逐个读取计算。
+    """
+    def log(msg, level="info"):
+        if log_func:
+            log_func(msg, text_widget, level)
+        else:
+            print(f"[LOG] {msg}")
+
+    hash_md5 = hashlib.md5()
+    
+    if os.path.isfile(path):
+        log(f"🔍 计算单个文件 MD5: {os.path.basename(path)}")
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(4096), b""):
+                hash_md5.update(chunk)
+    elif os.path.isdir(path):
+        log(f"🔍 计算文件夹 MD5: {os.path.basename(path)}")
+        # 获取所有文件列表并排序，以确保顺序一致
+        all_files = []
+        for root, dirs, files in os.walk(path):
+            for file in sorted(files):
+                full_path = os.path.join(root, file)
+                all_files.append(full_path)
+        
+        # 按排序后的列表计算每个文件的MD5并累加
+        for file_path in sorted(all_files):
+            log(f"  -> 处理文件: {os.path.relpath(file_path, path)}", "info")
+            with open(file_path, "rb") as f:
+                for chunk in iter(lambda: f.read(4096), b""):
+                    hash_md5.update(chunk)
+    else:
+        raise FileNotFoundError(f"路径不存在: {path}")
+    
+    return hash_md5.hexdigest()
+
 
 def log_message(msg, text_widget, level="info"):
     """带颜色日志"""
@@ -41,8 +79,19 @@ def log_message(msg, text_widget, level="info"):
     
     text_widget.after(0, _update)
 
-def compress_and_split_logic(source_path, output_prefix, chunk_size_mb, text_widget, progress_var, root):
+
+def compress_and_split_logic(source_path, output_prefix, chunk_size_mb, calculate_md5, text_widget, progress_var, root):
     try:
+        # --- 新增：根据选项决定是否计算源文件/文件夹的MD5 ---
+        original_md5 = None
+        if calculate_md5:
+            log_message("🔒 开始计算源文件/文件夹的MD5...", text_widget)
+            original_md5 = calculate_md5_for_path(source_path, text_widget, log_message)
+            log_message(f"✅ 源文件MD5计算完成: {original_md5}", text_widget, "success")
+        else:
+            log_message("⏭️ 跳过MD5计算步骤", text_widget)
+        # ----------------------------------------
+
         output_dir = os.path.dirname(output_prefix) or '.'
         if output_dir and not os.path.exists(output_dir):
             os.makedirs(output_dir)
@@ -81,6 +130,17 @@ def compress_and_split_logic(source_path, output_prefix, chunk_size_mb, text_wid
                 log_message(f"  → 已生成：{os.path.basename(chunk_filename)}", text_widget)
 
         os.remove(temp_archive_name)
+        
+        # --- 新增：根据选项决定是否将MD5值写入伴随文件 ---
+        if calculate_md5 and original_md5:
+            md5_file_path = f"{output_prefix}.md5"
+            with open(md5_file_path, 'w', encoding='utf-8') as f:
+                f.write(f"{original_md5}  {os.path.basename(temp_archive_name.replace('.part.tmp', ''))}\n")
+            log_message(f"📝 MD5校验码已保存至: {os.path.basename(md5_file_path)}", text_widget, "success")
+        else:
+            log_message("⏭️ 跳过生成MD5校验文件", text_widget)
+        # ------------------------------------
+
         progress_var.set(100)
         log_message("\n🎉 压缩分卷任务完成！", text_widget, "success")
         
@@ -94,6 +154,7 @@ def compress_and_split_logic(source_path, output_prefix, chunk_size_mb, text_wid
         log_message(f"❌ 错误：{str(e)}", text_widget, "error")
         messagebox.showerror("错误", f"压缩过程中出错:\n{str(e)}")
         progress_var.set(0)
+
 
 def merge_and_extract_logic(prefix_pattern, output_dir, text_widget, progress_var, root):
     try:
@@ -140,10 +201,17 @@ def merge_and_extract_logic(prefix_pattern, output_dir, text_widget, progress_va
                         if total_size > 0:
                             progress = int((current_read / total_size) * 100)
                             progress_var.set(progress)
-                            if idx % 5 == 0:
+                            if idx % 5 == 0: # 减少UI更新频率
                                 root.update()
 
-        log_message(f" 分卷已合并为临时文件", text_widget)
+        log_message(f"✅ 分卷已合并为临时文件", text_widget)
+        
+        # --- 新增：计算合并后文件的MD5 (解压端始终计算，用于比对) ---
+        log_message("🔒 计算合并后文件的MD5...", text_widget)
+        merged_md5 = calculate_md5_for_path(temp_merged_name, text_widget, log_message)
+        log_message(f"✅ 合并文件MD5计算完成: {merged_md5}", text_widget, "success")
+        # -----------------------------------
+
         log_message("📥 正在解压...", text_widget)
         root.update()
 
@@ -155,7 +223,28 @@ def merge_and_extract_logic(prefix_pattern, output_dir, text_widget, progress_va
             except TypeError:
                 tar.extractall(path=output_dir)
 
-        os.remove(temp_merged_name)
+        # --- 新增：尝试读取压缩时生成的MD5文件并进行比对 ---
+        md5_file_path = f"{prefix_pattern}.md5"
+        expected_md5 = None
+        if os.path.exists(md5_file_path):
+            try:
+                with open(md5_file_path, 'r', encoding='utf-8') as f:
+                    first_line = f.readline().strip()
+                    expected_md5 = first_line.split()[0] if first_line else None
+            except Exception as e:
+                log_message(f"⚠️  读取MD5校验文件失败: {e}", text_widget, "error")
+        
+        if expected_md5:
+            if merged_md5.lower() == expected_md5.lower():
+                log_message(f"\n✅ MD5校验成功！数据完整无误。", text_widget, "success")
+            else:
+                log_message(f"\n❌ MD5校验失败！原始MD5: {expected_md5}, 当前MD5: {merged_md5}", text_widget, "error")
+                messagebox.showwarning("警告", f"MD5校验失败！解压出的数据可能已损坏。\n原始MD5: {expected_md5}\n当前MD5: {merged_md5}")
+        else:
+            log_message(f"\n⚠️  未找到对应的MD5校验文件，无法自动验证数据完整性。", text_widget, "info")
+        # ----------------------------------------------------
+
+        os.remove(temp_merged_name) # 删除临时合并文件
         progress_var.set(100)
         log_message(f"\n✅ 解压完成！文件位于：{output_dir}", text_widget, "success")
         
@@ -168,6 +257,7 @@ def merge_and_extract_logic(prefix_pattern, output_dir, text_widget, progress_va
         log_message(f"❌ 错误：{str(e)}", text_widget, "error")
         messagebox.showerror("错误", f"解压过程中出错:\n{str(e)}")
         progress_var.set(0)
+
 
 # ================= GUI 界面部分（含菜单栏）=================
 
@@ -200,11 +290,11 @@ class ModernBackupApp:
         self.source_path = tk.StringVar()
         self.output_prefix = tk.StringVar()
         self.chunk_size = tk.IntVar(value=4000)
+        self.calculate_md5 = tk.BooleanVar(value=True)  # 默认勾选
         self.merge_prefix = tk.StringVar()
         self.merge_output = tk.StringVar()
         
         self.create_widgets()
-        self.setup_drag_drop()
 
     def create_menu(self):
         """创建菜单栏"""
@@ -287,6 +377,9 @@ class ModernBackupApp:
         style.configure("TButton", font=self.font_normal, padding=int(5 * self.SCALE_FACTOR))
         style.configure("TLabel", font=self.font_normal)
         style.configure("TNotebook.Tab", font=self.font_normal, padding=[int(12 * self.SCALE_FACTOR), int(8 * self.SCALE_FACTOR)])
+        
+        # 【修复】设置 Checkbutton 的自定义样式
+        style.configure("Custom.TCheckbutton", font=self.font_normal)
         # ---------------------
 
         # 主框架
@@ -308,26 +401,34 @@ class ModernBackupApp:
         
         # 源文件
         ttk.Label(frame_compress, text="源文件/文件夹:", font=self.font_bold).grid(row=0, column=0, sticky='w', pady=int(10 * self.SCALE_FACTOR))
-        source_entry = ttk.Entry(frame_compress, textvariable=self.source_path, width=60) # 移除了 font 参数，由 Style 控制
+        source_entry = ttk.Entry(frame_compress, textvariable=self.source_path, width=60)
         source_entry.grid(row=0, column=1, padx=int(10 * self.SCALE_FACTOR), pady=int(10 * self.SCALE_FACTOR), sticky='ew')
         ttk.Button(frame_compress, text="📂 浏览...", command=self.browse_source, width=12).grid(row=0, column=2, pady=int(10 * self.SCALE_FACTOR))
         
         # 输出前缀
         ttk.Label(frame_compress, text="输出前缀 (含路径):", font=self.font_bold).grid(row=1, column=0, sticky='w', pady=int(10 * self.SCALE_FACTOR))
-        prefix_entry = ttk.Entry(frame_compress, textvariable=self.output_prefix, width=60) # 移除了 font 参数，由 Style 控制
+        prefix_entry = ttk.Entry(frame_compress, textvariable=self.output_prefix, width=60)
         prefix_entry.grid(row=1, column=1, padx=int(10 * self.SCALE_FACTOR), pady=int(10 * self.SCALE_FACTOR), sticky='ew')
         ttk.Button(frame_compress, text="📁 选择位置", command=self.browse_compress_dest, width=12).grid(row=1, column=2, pady=int(10 * self.SCALE_FACTOR))
         ttk.Label(frame_compress, text="例：D:\\Backup\\mydata", font=self.font_small, foreground="gray").grid(row=2, column=1, sticky='w', padx=int(10 * self.SCALE_FACTOR))
         
         # 分卷大小
         ttk.Label(frame_compress, text="分卷大小 (MB):", font=self.font_bold).grid(row=3, column=0, sticky='w', pady=int(10 * self.SCALE_FACTOR))
-        size_spin = ttk.Spinbox(frame_compress, from_=1, to=10240, textvariable=self.chunk_size, width=10) # 移除了 font 参数，由 Style 控制
+        size_spin = ttk.Spinbox(frame_compress, from_=1, to=10240, textvariable=self.chunk_size, width=10)
         size_spin.grid(row=3, column=1, sticky='w', padx=int(10 * self.SCALE_FACTOR), pady=int(10 * self.SCALE_FACTOR))
+        
+        # 【修复】MD5计算复选框 - 使用自定义样式
+        ttk.Checkbutton(
+            frame_compress,
+            text="计算文件MD5校验码",
+            variable=self.calculate_md5,
+            style="Custom.TCheckbutton"  # 应用自定义样式
+        ).grid(row=4, column=0, columnspan=3, sticky='w', pady=int(10 * self.SCALE_FACTOR))
         
         # 按钮
         btn_frame = ttk.Frame(frame_compress)
-        btn_frame.grid(row=4, column=0, columnspan=3, pady=int(30 * self.SCALE_FACTOR))
-        compress_btn = ttk.Button(btn_frame, text="🚀 开始压缩分卷", command=self.start_compress, width=20) # 移除了 font 参数，由 Style 控制
+        btn_frame.grid(row=5, column=0, columnspan=3, pady=int(30 * self.SCALE_FACTOR))
+        compress_btn = ttk.Button(btn_frame, text="🚀 开始压缩分卷", command=self.start_compress, width=20)
         compress_btn.pack(side='left', padx=int(10 * self.SCALE_FACTOR))
         
         # --- 合并解压页面 ---
@@ -336,21 +437,21 @@ class ModernBackupApp:
         
         # 分卷前缀
         ttk.Label(frame_merge, text="分卷文件前缀:", font=self.font_bold).grid(row=0, column=0, sticky='w', pady=int(10 * self.SCALE_FACTOR))
-        merge_entry = ttk.Entry(frame_merge, textvariable=self.merge_prefix, width=60) # 移除了 font 参数，由 Style 控制
+        merge_entry = ttk.Entry(frame_merge, textvariable=self.merge_prefix, width=60)
         merge_entry.grid(row=0, column=1, padx=int(10 * self.SCALE_FACTOR), pady=int(10 * self.SCALE_FACTOR), sticky='ew')
         ttk.Button(frame_merge, text="📄 选择分卷", command=self.browse_merge_source, width=12).grid(row=0, column=2, pady=int(10 * self.SCALE_FACTOR))
         ttk.Label(frame_merge, text="自动识别 .part.001 等", font=self.font_small, foreground="gray").grid(row=1, column=1, sticky='w', padx=int(10 * self.SCALE_FACTOR))
         
         # 输出目录
         ttk.Label(frame_merge, text="解压目标目录:", font=self.font_bold).grid(row=2, column=0, sticky='w', pady=int(10 * self.SCALE_FACTOR))
-        dest_entry = ttk.Entry(frame_merge, textvariable=self.merge_output, width=60) # 移除了 font 参数，由 Style 控制
+        dest_entry = ttk.Entry(frame_merge, textvariable=self.merge_output, width=60)
         dest_entry.grid(row=2, column=1, padx=int(10 * self.SCALE_FACTOR), pady=int(10 * self.SCALE_FACTOR), sticky='ew')
         ttk.Button(frame_merge, text="📁 浏览...", command=self.browse_merge_dest, width=12).grid(row=2, column=2, pady=int(10 * self.SCALE_FACTOR))
         
         # 按钮
         btn_frame2 = ttk.Frame(frame_merge)
         btn_frame2.grid(row=3, column=0, columnspan=3, pady=int(30 * self.SCALE_FACTOR))
-        merge_btn = ttk.Button(btn_frame2, text="🔄 开始合并解压", command=self.start_merge, width=20) # 移除了 font 参数，由 Style 控制
+        merge_btn = ttk.Button(btn_frame2, text="🔄 开始合并解压", command=self.start_merge, width=20)
         merge_btn.pack(side='left', padx=int(10 * self.SCALE_FACTOR))
         
         # --- 日志与进度区域 ---
@@ -358,7 +459,7 @@ class ModernBackupApp:
         log_frame.pack(fill='both', expand=True, pady=(0, int(10 * self.SCALE_FACTOR)))
         
         self.log_text = scrolledtext.ScrolledText(log_frame, height=12, state='disabled', 
-                                                 font=("Consolas", int(9 * self.SCALE_FACTOR)), bg="#f8f9fa")
+                                                 font=self.font_normal, bg="#f8f9fa")
         self.log_text.pack(fill='both', expand=True)
         
         # 进度条
@@ -377,28 +478,6 @@ class ModernBackupApp:
 
     def update_progress_label(self, *args):
         self.progress_label.config(text=f"{self.progress_var.get()}%")
-
-    def setup_drag_drop(self):
-        """简单拖拽支持（仅限Windows）"""
-        try:
-            from tkinter import DND_FILES
-            self.root.drop_target_register(DND_FILES)
-            self.root.dnd_bind('<<Drop>>', self.on_drop)
-        except:
-            pass  # 非Windows系统忽略
-
-    def on_drop(self, event):
-        files = self.root.splitlist(event.data)
-        if files:
-            file_path = files[0].strip('{}')  # 移除花括号
-            if os.path.isfile(file_path) or os.path.isdir(file_path):
-                self.source_path.set(file_path)
-                # 自动填充输出前缀
-                if not self.output_prefix.get():
-                    dirname = os.path.dirname(file_path)
-                    basename = os.path.basename(file_path)
-                    self.output_prefix.set(os.path.join(dirname, f"{basename}_backup"))
-                log_message(f"📎 拖入文件：{os.path.basename(file_path)}", self.log_text)
 
     def browse_source(self):
         path = filedialog.askopenfilename(title="选择要压缩的文件")
@@ -437,6 +516,7 @@ class ModernBackupApp:
         source = self.source_path.get()
         prefix = self.output_prefix.get()
         size = self.chunk_size.get()
+        calc_md5 = self.calculate_md5.get() # 获取复选框状态
 
         if not source or not os.path.exists(source):
             messagebox.showerror("错误", "请选择有效的源文件或文件夹！")
@@ -449,7 +529,7 @@ class ModernBackupApp:
         self.progress_var.set(0)
         
         thread = threading.Thread(target=compress_and_split_logic, 
-                                args=(source, prefix, size, self.log_text, self.progress_var, self.root))
+                                args=(source, prefix, size, calc_md5, self.log_text, self.progress_var, self.root))
         thread.daemon = True
         thread.start()
 
